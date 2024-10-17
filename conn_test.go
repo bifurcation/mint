@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -176,10 +177,12 @@ var (
 	certificates, clientCertificates []*Certificate
 	clientName, serverName           string
 
-	psk  PreSharedKey
-	psks *PSKMapCache
+	psk      PreSharedKey
+	hkdfPsk  PreSharedKey
+	psks     *PSKMapCache
+	hkdfPsks *PSKMapCache
 
-	basicConfig, dtlsConfig, nbConfig, nbDTLSConfig, hrrConfig, alpnConfig, pskConfig, pskDTLSConfig, pskECDHEConfig, pskDHEConfig, resumptionConfig, ffdhConfig, x25519Config *Config
+	basicConfig, dtlsConfig, nbConfig, nbDTLSConfig, hrrConfig, alpnConfig, rawConfig, pskConfig, pskDTLSConfig, pskECDHEConfig, pskDHEConfig, certWithExternPSKConfig, rawWithExternPSKConfig, rawWithExternPSKFromHKDFConfig, resumptionConfig, ffdhConfig, x25519Config *Config
 )
 
 func init() {
@@ -197,11 +200,25 @@ func init() {
 		panic(err)
 	}
 
+	derPublicKey, err := marshalSigningKey(clientKey.Public())
+	if err != nil {
+		panic(err)
+	}
+
+	epskid := computeEpskid(derPublicKey)
+
 	psk = PreSharedKey{
 		CipherSuite:  TLS_AES_128_GCM_SHA256,
 		IsResumption: false,
 		Identity:     []byte{0, 1, 2, 3},
 		Key:          []byte{4, 5, 6, 7},
+	}
+
+	hkdfPsk = PreSharedKey{
+		CipherSuite:  TLS_AES_128_GCM_SHA256,
+		IsResumption: false,
+		Identity:     epskid,
+		Key:          derPublicKey,
 	}
 	certificates = []*Certificate{
 		{
@@ -218,6 +235,11 @@ func init() {
 	psks = &PSKMapCache{
 		serverName: psk,
 		"00010203": psk,
+	}
+
+	hkdfPsks = &PSKMapCache{
+		serverName:                 hkdfPsk,
+		hex.EncodeToString(epskid): hkdfPsk,
 	}
 
 	basicConfig = &Config{
@@ -262,6 +284,13 @@ func init() {
 		InsecureSkipVerify: true,
 	}
 
+	rawConfig = &Config{
+		ServerName:         serverName,
+		Certificates:       certificates,
+		AllowRawPublicKeys: true,
+		InsecureSkipVerify: true,
+	}
+
 	pskConfig = &Config{
 		ServerName:         serverName,
 		CipherSuites:       []CipherSuite{TLS_AES_128_GCM_SHA256},
@@ -295,6 +324,35 @@ func init() {
 		PSKs:               psks,
 		Groups:             []NamedGroup{FFDHE2048},
 		InsecureSkipVerify: true,
+	}
+
+	certWithExternPSKConfig = &Config{
+		ServerName:         serverName,
+		Certificates:       certificates,
+		PSKs:               psks,
+		CertWithExternPSK:  true,
+		InsecureSkipVerify: true,
+	}
+
+	rawWithExternPSKConfig = &Config{
+		ServerName:         serverName,
+		Certificates:       certificates,
+		PSKs:               psks,
+		AllowRawPublicKeys: true,
+		ForbidCertificates: true,
+		CertWithExternPSK:  true,
+		InsecureSkipVerify: true,
+	}
+
+	rawWithExternPSKFromHKDFConfig = &Config{
+		ServerName:         serverName,
+		Certificates:       certificates,
+		PSKs:               hkdfPsks,
+		AllowRawPublicKeys: true,
+		ForbidCertificates: true,
+		CertWithExternPSK:  true,
+		InsecureSkipVerify: true,
+		RequireClientAuth:  true,
 	}
 
 	resumptionConfig = &Config{
@@ -357,11 +415,13 @@ func checkConsistency(t *testing.T, client *Conn, server *Conn) {
 
 func testConnInner(t *testing.T, name string, p testInstanceState) {
 	// Configs array:
-	configs := map[string]*Config{"basic config": basicConfig,
-		"HRR":    hrrConfig,
-		"ALPN":   alpnConfig,
-		"FFDH":   ffdhConfig,
-		"x25519": x25519Config,
+	configs := map[string]*Config{
+		"basic config": basicConfig,
+		"HRR":          hrrConfig,
+		"ALPN":         alpnConfig,
+		"RawPK":        rawConfig,
+		"FFDH":         ffdhConfig,
+		"x25519":       x25519Config,
 	}
 
 	c := configs[p["config"]]
@@ -400,6 +460,7 @@ func TestBasicFlows(t *testing.T) {
 			"basic config",
 			"HRR",
 			"ALPN",
+			"RawPK",
 			"FFDH",
 			"x25519",
 		},
@@ -742,6 +803,32 @@ func TestClientAuthVerifyPeerRejected(t *testing.T) {
 
 func TestPSKFlows(t *testing.T) {
 	for _, conf := range []*Config{pskConfig, pskECDHEConfig, pskDHEConfig} {
+		cConn, sConn := pipe()
+
+		client := Client(cConn, conf)
+		server := Server(sConn, conf)
+
+		var clientAlert, serverAlert Alert
+
+		done := make(chan bool)
+		go func(t *testing.T) {
+			serverAlert = server.Handshake()
+			assertEquals(t, serverAlert, AlertNoAlert)
+			done <- true
+		}(t)
+
+		clientAlert = client.Handshake()
+		assertEquals(t, clientAlert, AlertNoAlert)
+
+		<-done
+
+		checkConsistency(t, client, server)
+
+		assertTrue(t, client.state.Params.UsingPSK, "Session did not use the provided PSK")
+	}
+}
+func TestRFC8773Flows(t *testing.T) {
+	for _, conf := range []*Config{certWithExternPSKConfig, rawWithExternPSKConfig, rawWithExternPSKFromHKDFConfig} {
 		cConn, sConn := pipe()
 
 		client := Client(cConn, conf)
@@ -1232,9 +1319,9 @@ func TestConnectionState(t *testing.T) {
 	serverCS := server.ConnectionState()
 	assertEquals(t, clientCS.CipherSuite.Suite, configClient.CipherSuites[0])
 	assertDeepEquals(t, clientCS.VerifiedChains, [][]*x509.Certificate{{serverCert}})
-	assertDeepEquals(t, clientCS.PeerCertificates, []*x509.Certificate{serverCert})
+	assertDeepEquals(t, clientCS.PeerCertificates, [][]byte{serverCert.Raw})
 	assertEquals(t, serverCS.CipherSuite.Suite, serverConfig.CipherSuites[0])
-	assertDeepEquals(t, serverCS.PeerCertificates, []*x509.Certificate{clientCert})
+	assertDeepEquals(t, serverCS.PeerCertificates, [][]byte{clientCert.Raw})
 }
 
 func TestDTLS(t *testing.T) {

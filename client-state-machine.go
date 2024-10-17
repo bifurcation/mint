@@ -102,6 +102,27 @@ func (state clientStateStart) Next(hr handshakeMessageReader) (HandshakeState, [
 		alpn = &ALPNExtension{Protocols: state.Opts.NextProtos}
 	}
 
+	// Raw public keys
+	var cct *ClientCertTypeExtension
+	var sct *ServerCertTypeExtension
+	if state.Config.AllowRawPublicKeys || !state.Config.ForbidCertificates {
+		cct = &ClientCertTypeExtension{HandshakeType: HandshakeTypeClientHello}
+		sct = &ServerCertTypeExtension{HandshakeType: HandshakeTypeClientHello}
+
+		if state.Config.AllowRawPublicKeys {
+			cct.CertificateTypes = append(cct.CertificateTypes, CertificateTypeRawPublicKey)
+			sct.CertificateTypes = append(sct.CertificateTypes, CertificateTypeRawPublicKey)
+		}
+
+		if !state.Config.ForbidCertificates {
+			cct.CertificateTypes = append(cct.CertificateTypes, CertificateTypeX509)
+			sct.CertificateTypes = append(sct.CertificateTypes, CertificateTypeX509)
+		}
+	}
+	if state.Config.AllowRawPublicKeys || state.Config.ForbidCertificates {
+		logf(logTypeHandshake, "[ClientStateStart] AllowRawPublicKeys only")
+	}
+
 	// Construct base ClientHello
 	ch := &ClientHelloBody{
 		LegacyVersion: wireVersion(state.hsCtx.hIn),
@@ -113,7 +134,7 @@ func (state clientStateStart) Next(hr handshakeMessageReader) (HandshakeState, [
 		return nil, nil, AlertInternalError
 	}
 	for _, ext := range []ExtensionBody{&sv, &sni, &ks, &sg, &sa} {
-		err := ch.Extensions.Add(ext)
+		err = ch.Extensions.Add(ext)
 		if err != nil {
 			logf(logTypeHandshake, "[ClientStateStart] Error adding extension type=[%v] [%v]", ext.Type(), err)
 			return nil, nil, AlertInternalError
@@ -125,6 +146,18 @@ func (state clientStateStart) Next(hr handshakeMessageReader) (HandshakeState, [
 		err := ch.Extensions.Add(alpn)
 		if err != nil {
 			logf(logTypeHandshake, "[ClientStateStart] Error adding ALPN extension [%v]", err)
+			return nil, nil, AlertInternalError
+		}
+	}
+	if cct != nil {
+		err = ch.Extensions.Add(cct)
+		if err != nil {
+			logf(logTypeHandshake, "[ClientStateStart] Error adding ClientCertType extension [%v]", err)
+			return nil, nil, AlertInternalError
+		}
+		err = ch.Extensions.Add(sct)
+		if err != nil {
+			logf(logTypeHandshake, "[ClientStateStart] Error adding ServerCertType extension [%v]", err)
 			return nil, nil, AlertInternalError
 		}
 	}
@@ -157,6 +190,7 @@ func (state clientStateStart) Next(hr handshakeMessageReader) (HandshakeState, [
 	// Handle PSK and EarlyData just before transmitting, so that we can
 	// calculate the PSK binder value
 	var psk *PreSharedKeyExtension
+	var certWithExternPSK *CertWithExternPSKExtension
 	var ed *EarlyDataExtension
 	var offeredPSK PreSharedKey
 	var earlyHash crypto.Hash
@@ -214,6 +248,12 @@ func (state clientStateStart) Next(hr handshakeMessageReader) (HandshakeState, [
 				// Note: Stub to get the length fields right
 				{Binder: bytes.Repeat([]byte{0x00}, params.Hash.Size())},
 			},
+		}
+
+		if state.Config.CertWithExternPSK == true {
+			logf(logTypeHandshake, "Adding CertWithExternPSKExtension")
+			certWithExternPSK = &CertWithExternPSKExtension{}
+			ch.Extensions.Add(certWithExternPSK)
 		}
 		ch.Extensions.Add(psk)
 
@@ -443,11 +483,13 @@ func (state clientStateWaitSH) Next(hr handshakeMessageReader) (HandshakeState, 
 	// Do PSK or key agreement depending on extensions
 	serverPSK := PreSharedKeyExtension{HandshakeType: HandshakeTypeServerHello}
 	serverKeyShare := KeyShareExtension{HandshakeType: HandshakeTypeServerHello}
+	certWithExternPSK := CertWithExternPSKExtension{}
 
 	foundExts, err := sh.Extensions.Parse(
 		[]ExtensionBody{
 			&serverPSK,
 			&serverKeyShare,
+			&certWithExternPSK,
 		})
 	if err != nil {
 		logf(logTypeHandshake, "[ClientWaitSH] Error processing extensions [%v]", err)
@@ -456,6 +498,12 @@ func (state clientStateWaitSH) Next(hr handshakeMessageReader) (HandshakeState, 
 
 	if foundExts[ExtensionTypePreSharedKey] && (serverPSK.SelectedIdentity == 0) {
 		state.Params.UsingPSK = true
+		logf(logTypeHandshake, "[ClientStateWaitSH] UsingPSK")
+	}
+
+	if foundExts[ExtensionTypeCertWithExternPSK] {
+		state.Params.UsingCertWithExternPSK = true
+		logf(logTypeHandshake, "[ClientStateWaitSH] Found ExtensionTypeCertWithExternPSK")
 	}
 
 	var dhSecret []byte
@@ -590,11 +638,15 @@ func (state clientStateWaitEE) Next(hr handshakeMessageReader) (HandshakeState, 
 
 	serverALPN := &ALPNExtension{}
 	serverEarlyData := &EarlyDataExtension{}
+	serverClientCertType := &ClientCertTypeExtension{HandshakeType: HandshakeTypeEncryptedExtensions}
+	serverServerCertType := &ServerCertTypeExtension{HandshakeType: HandshakeTypeEncryptedExtensions}
 
 	foundExts, err := ee.Extensions.Parse(
 		[]ExtensionBody{
 			serverALPN,
 			serverEarlyData,
+			serverClientCertType,
+			serverServerCertType,
 		})
 	if err != nil {
 		logf(logTypeHandshake, "[ClientStateWaitEE] Error decoding extensions: %v", err)
@@ -607,6 +659,15 @@ func (state clientStateWaitEE) Next(hr handshakeMessageReader) (HandshakeState, 
 		state.Params.NextProto = serverALPN.Protocols[0]
 	}
 
+	if foundExts[ExtensionTypeClientCertType] &&
+		foundExts[ExtensionTypeServerCertType] &&
+		state.Config.AllowRawPublicKeys {
+		foundClient := serverClientCertType.CertificateTypes[0] == CertificateTypeRawPublicKey
+		foundServer := serverServerCertType.CertificateTypes[0] == CertificateTypeRawPublicKey
+		state.Params.UsingRawPublicKeys = foundClient && foundServer
+		logf(logTypeHandshake, "[ClientStateWaitEE] UsingRawPublicKeys")
+	}
+
 	state.handshakeHash.Write(hm.Marshal())
 
 	toSend := []HandshakeAction{}
@@ -617,7 +678,8 @@ func (state clientStateWaitEE) Next(hr handshakeMessageReader) (HandshakeState, 
 			KeySet: makeTrafficKeys(state.cryptoParams, state.clientHandshakeTrafficSecret)})
 	}
 
-	if state.Params.UsingPSK {
+	if state.Params.UsingPSK && !state.Params.UsingCertWithExternPSK {
+		logf(logTypeHandshake, "[ClientStateWaitEE] UsingPSK, not UsingCertWithExternPSK")
 		logf(logTypeHandshake, "[ClientStateWaitEE] -> [ClientStateWaitFinished]")
 		nextState := clientStateWaitFinished{
 			Params:                       state.Params,
@@ -818,44 +880,72 @@ func (state clientStateWaitCV) Next(hr handshakeMessageReader) (HandshakeState, 
 	hcv := state.handshakeHash.Sum(nil)
 	logf(logTypeHandshake, "Handshake Hash to be verified: [%d] %x", len(hcv), hcv)
 
-	serverPublicKey := state.serverCertificate.CertificateList[0].CertData.PublicKey
+	certs := make([][]byte, len(state.serverCertificate.CertificateList))
+	for i, certEntry := range state.serverCertificate.CertificateList {
+		certs[i] = certEntry.CertData
+	}
+
+	var err error
+	var serverPublicKey crypto.PublicKey
+	var eeCert *x509.Certificate
+	if !state.Params.UsingRawPublicKeys {
+		eeCert, err = x509.ParseCertificate(certs[0])
+		if err != nil {
+			logf(logTypeHandshake, "[ClientStateWaitCV] Unable to parse client cert: %v", err)
+		}
+
+		serverPublicKey = eeCert.PublicKey
+	} else {
+		serverPublicKey, err = unmarshalSigningKey(certs[0])
+		if state.Params.UsingPSK {
+			logf(logTypeHandshake, "[ClientStateWaitCV] UsingRawPublicKeys and PSK")
+		} else {
+			logf(logTypeHandshake, "[ClientStateWaitCV] UsingRawPublicKeys")
+		}
+		if err != nil {
+			logf(logTypeHandshake, "[ClientStateWaitCV] Unable to parse raw public key: %v", err)
+		}
+	}
+
 	if err := certVerify.Verify(serverPublicKey, hcv); err != nil {
 		logf(logTypeHandshake, "[ClientStateWaitCV] Server signature failed to verify")
 		return nil, nil, AlertHandshakeFailure
 	}
 
-	certs := make([]*x509.Certificate, len(state.serverCertificate.CertificateList))
-	rawCerts := make([][]byte, len(state.serverCertificate.CertificateList))
-	for i, certEntry := range state.serverCertificate.CertificateList {
-		certs[i] = certEntry.CertData
-		rawCerts[i] = certEntry.CertData.Raw
-	}
-
 	var verifiedChains [][]*x509.Certificate
-	if !state.Config.InsecureSkipVerify {
-		opts := x509.VerifyOptions{
-			Roots:         state.Config.RootCAs,
-			CurrentTime:   state.Config.time(),
-			DNSName:       state.Config.ServerName,
-			Intermediates: x509.NewCertPool(),
-		}
-
-		for i, cert := range certs {
-			if i == 0 {
-				continue
+	if !state.Params.UsingRawPublicKeys {
+		if !state.Config.InsecureSkipVerify {
+			opts := x509.VerifyOptions{
+				Roots:         state.Config.RootCAs,
+				CurrentTime:   state.Config.time(),
+				DNSName:       state.Config.ServerName,
+				Intermediates: x509.NewCertPool(),
 			}
-			opts.Intermediates.AddCert(cert)
-		}
-		var err error
-		verifiedChains, err = certs[0].Verify(opts)
-		if err != nil {
-			logf(logTypeHandshake, "[ClientStateWaitCV] Certificate verification failed: %s", err)
-			return nil, nil, AlertBadCertificate
+
+			for i, cert := range certs {
+				if i == 0 {
+					continue
+				}
+
+				caCert, err := x509.ParseCertificate(cert)
+				if err != nil {
+					logf(logTypeHandshake, "[ClientStateWaitCV] Error parsing server chain: %v", err)
+					return nil, nil, AlertDecodeError
+				}
+
+				opts.Intermediates.AddCert(caCert)
+			}
+			var err error
+			verifiedChains, err = eeCert.Verify(opts)
+			if err != nil {
+				logf(logTypeHandshake, "[ClientStateWaitCV] Certificate verification failed: %s", err)
+				return nil, nil, AlertBadCertificate
+			}
 		}
 	}
 
 	if state.Config.VerifyPeerCertificate != nil {
-		if err := state.Config.VerifyPeerCertificate(rawCerts, verifiedChains); err != nil {
+		if err := state.Config.VerifyPeerCertificate(certs, verifiedChains); err != nil {
 			logf(logTypeHandshake, "[ClientStateWaitCV] Application rejected server certificate: %s", err)
 			return nil, nil, AlertBadCertificate
 		}
@@ -888,7 +978,7 @@ type clientStateWaitFinished struct {
 
 	certificates             []*Certificate
 	serverCertificateRequest *CertificateRequestBody
-	peerCertificates         []*x509.Certificate
+	peerCertificates         [][]byte
 	verifiedChains           [][]*x509.Certificate
 
 	masterSecret                 []byte
@@ -1000,12 +1090,23 @@ func (state clientStateWaitFinished) Next(hr handshakeMessageReader) (HandshakeS
 			state.handshakeHash.Write(certm.Marshal())
 		} else {
 			// Create and send Certificate, CertificateVerify
-			certificate := &CertificateBody{
-				CertificateList: make([]CertificateEntry, len(cert.Chain)),
+			var certList []CertificateEntry
+			if !state.Params.UsingRawPublicKeys {
+				certList = make([]CertificateEntry, len(cert.Chain))
+				for i, entry := range cert.Chain {
+					certList[i] = CertificateEntry{CertData: entry.Raw}
+				}
+			} else {
+				certData, err := marshalSigningKey(cert.PrivateKey.Public())
+				if err != nil {
+					logf(logTypeHandshake, "[ClientStateWaitFinished] Unable to marshal raw public key [%v]", err)
+					return nil, nil, AlertInternalError
+				}
+
+				certList = []CertificateEntry{{CertData: certData}}
 			}
-			for i, entry := range cert.Chain {
-				certificate.CertificateList[i] = CertificateEntry{CertData: entry}
-			}
+
+			certificate := &CertificateBody{CertificateList: certList}
 			certm, err := state.hsCtx.hOut.HandshakeMessageFromBody(certificate)
 			if err != nil {
 				logf(logTypeHandshake, "[ClientStateWaitFinished] Error marshaling Certificate [%v]", err)
@@ -1015,6 +1116,7 @@ func (state clientStateWaitFinished) Next(hr handshakeMessageReader) (HandshakeS
 			toSend = append(toSend, QueueHandshakeMessage{certm})
 			state.handshakeHash.Write(certm.Marshal())
 
+			// Create and send CertificateVerify
 			hcv := state.handshakeHash.Sum(nil)
 			logf(logTypeHandshake, "Handshake Hash to be verified: [%d] %x", len(hcv), hcv)
 

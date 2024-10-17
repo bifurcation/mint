@@ -9,6 +9,8 @@ import (
 
 // We use this environment variable to control logging.  It should be a
 // comma-separated list of log tags (see below) or "*" to enable all logging.
+// Usage example:
+// $ MINT_LOG=* go test -v
 const logConfigVar = "MINT_LOG"
 
 // Pre-defined log types
